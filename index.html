@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>講義ノート</title>
+<style>
+:root{color-scheme:light dark;--m:#888;--l:#8884}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;font:16px/1.7 -apple-system,"Hiragino Sans",sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:8px 12px;border-bottom:1px solid var(--l)}
+button,input{font:inherit;padding:6px 12px;border:1px solid var(--l);border-radius:8px;background:none;color:inherit}
+#rec.on{background:#d92d20;border-color:#d92d20;color:#fff}
+#t{flex:1;color:var(--m);font-variant-numeric:tabular-nums}
+summary{list-style:none;padding:4px 10px;cursor:pointer}
+details{position:relative}
+details>div{position:absolute;right:0;top:38px;z-index:9;width:min(340px,90vw);display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--l);border-radius:12px;background:Canvas}
+main{flex:1;min-height:0;display:grid;grid-template-columns:2fr 3fr}
+#tr{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--l)}
+#lines,#notes{flex:1;min-height:0;overflow:auto;padding:12px 16px}
+#lines{color:var(--m)}
+#lines time{font-size:12px;margin-right:6px}
+#lines .k{color:inherit;font-weight:600}
+#live{opacity:.6}
+#memo{border-radius:0;border-width:1px 0 0}
+#notes h1,#notes h2,#notes h3{font-size:1.05em;margin:1.2em 0 .3em}
+#notes h2{border-bottom:1px solid var(--l)}
+#notes ul{list-style:none;margin:.2em 0;padding:0}
+#notes li::before{content:"・";color:var(--m)}
+#notes p{margin:.3em 0}
+footer{padding:3px 12px;font-size:12px;color:var(--m);border-top:1px solid var(--l);min-height:24px}
+footer.e{color:#d92d20}
+@media(max-width:700px){main{grid-template-columns:1fr;grid-template-rows:1fr 2fr}#tr{border:0;border-bottom:1px solid var(--l)}}
+</style>
+</head>
+<body>
+<header>
+  <button id="rec">● 開始</button>
+  <span id="t">0:00</span>
+  <button id="now">今すぐ更新</button>
+  <details id="menu"><summary>⋯</summary><div>
+    <input id="ctx" placeholder="科目・用語ヒント">
+    <input id="key" type="password" placeholder="APIキー（この端末だけに保存）" autocomplete="off" autocapitalize="off">
+    <button id="fin">最終整理</button>
+    <button id="save">.md保存</button>
+    <button id="clr">消去</button>
+  </div></details>
+</header>
+<main>
+  <section id="tr"><div id="lines"><div id="live"></div></div><input id="memo" placeholder="メモ（Enter）"></section>
+  <section id="notes"></section>
+</main>
+<footer id="st"></footer>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const KEY = 'lecnote.v1', KEYSTORE = 'lecnote.key';
+const EVERY = 90_000, MIN = 150;
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const MODEL = 'claude-haiku-5-5';   // ノート更新・最終整理とも同じモデル
+const SYSTEM_LIVE = `あなたは大学講義のノートを取る専属ノートテイカー。講義の音声認識の書き起こし（誤変換・言い淀み・句読点なしを含む）が少しずつ渡される。
+- 「現在のノート」に新しい書き起こしの内容を反映し、更新後のノート全文だけをMarkdownで出力する。前置き・説明・コードフェンスは付けない
+- 構造は「## トピック見出し」→箇条書き（入れ子可）。既存の構造は保ち、同じ話題の続きは既存の見出しの下に足す。話題が変わったら新しい見出しを作る
+- 定義・用語は **太字**。数式はプレーンテキスト／Unicodeで読みやすく書く（LaTeXは使わない）
+- 先生が強調した点（「ここ重要」「試験に出る」等）は行頭に ★。課題・締切・試験・出席などの連絡は末尾の「## 連絡事項」にまとめる
+- 音声認識の誤変換は文脈と科目ヒントから補正する。聞き取れず不確かな箇所は（？）を付ける
+- ユーザーメモ（受講者本人が書いたもの）は必ず該当箇所に反映する
+- 雑談・脱線・教室運営の話は連絡事項以外は省く。書き起こしにないことを足さない
+- 言い換えの羅列ではなく、後で復習に使える密度で簡潔に
+- 新しい重要内容がなければ、現在のノートをそのまま出力する`;
+
+const SYSTEM_FINAL = `あなたは大学講義のノートを取る専属ノートテイカー。講義全体の書き起こし（音声認識。誤変換・言い淀み・句読点なしを含む）と、途中までのノートが渡される。
+ノートを最終版に仕上げ、Markdownで全文だけを出力する（前置き・コードフェンスなし）。
+- 書き起こしと照らして、抜けの補完・重複の整理・順序の修正・誤変換の補正をする。書き起こしにないことは足さない
+- 構造は「## トピック見出し」→箇条書き。定義・用語は **太字**、強調された点は行頭に ★、数式はLaTeXを使わずプレーンテキスト／Unicode
+- ユーザーメモがあれば必ず反映する
+- 末尾に次を付ける: 「## 連絡事項」（課題・締切・試験等。なければ省略）、「## まとめ」（3〜5行）、「## 用語集」（用語: 一行説明）、「## 要確認」（聞き取れなかった・不確かな点）`;
+
+function buildUser(b) {
+  const parts = [];
+  if (b.context) parts.push(`<科目・用語ヒント>\n${b.context}\n</科目・用語ヒント>`);
+  parts.push(`<現在のノート>\n${b.notes || '（まだなし）'}\n</現在のノート>`);
+  if (b.memos.length) parts.push(`<ユーザーメモ>\n${b.memos.join('\n')}\n</ユーザーメモ>`);
+  const tag = b.mode === 'final' ? '全書き起こし' : '新しい書き起こし';
+  parts.push(`<${tag}>\n${b.transcript || '（なし）'}\n</${tag}>`);
+  return parts.join('\n\n');
+}
+
+let S; try { S = JSON.parse(localStorage.getItem(KEY)); } catch {}
+S = Object.assign({ segs: [], memos: [], notes: '', sentSeg: 0, sentMemo: 0, accum: 0, context: '' }, S);
+let on = false, t0 = 0, busy = false, last = 0, rec, wake, fail = 0, live = '', dirty = false, n = 0;
+
+const el = () => S.accum + (on ? Date.now() - t0 : 0);
+const fmt = (ms) => { const s = ms / 1000 | 0, h = s / 3600 | 0, m = s % 3600 / 60 | 0;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
+const st = (m, e) => { $('st').textContent = m; $('st').className = e ? 'e' : ''; };
+const save = () => { if (!dirty) return; dirty = false; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} };
+const near = (b) => b.scrollHeight - b.scrollTop - b.clientHeight < 80;
+
+// ---- 表示 ----
+function line(x, memo) {
+  const d = document.createElement('div'), t = document.createElement('time');
+  t.textContent = fmt(x.t); if (memo) d.className = 'k';
+  d.append(t, (memo ? '★ ' : '') + x.text); return d;
+}
+function add(x, memo) {
+  const b = $('lines'), s = near(b);
+  b.insertBefore(line(x, memo), $('live')); if (s) b.scrollTop = b.scrollHeight;
+}
+function drawAll() {
+  const b = $('lines'); b.replaceChildren(...[...S.segs.map((x) => [x]), ...S.memos.map((x) => [x, 1])]
+    .sort((a, c) => a[0].t - c[0].t).map((a) => line(...a)), $('live')); b.scrollTop = b.scrollHeight;
+}
+function md(src) {
+  const e = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const i = (s) => s.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  let o = '', ul = 0; const c = () => { if (ul) { o += '</ul>'; ul = 0; } };
+  for (const l of e(src).split('\n')) {
+    let m;
+    if ((m = l.match(/^(#{1,3})\s+(.*)/))) { c(); o += `<h${m[1].length}>${i(m[2])}</h${m[1].length}>`; }
+    else if ((m = l.match(/^(\s*)[-*・]\s+(.*)/))) { if (!ul) { o += '<ul>'; ul = 1; } o += `<li style="margin-left:${(m[1].length >> 1) * 1.2}em">${i(m[2])}</li>`; }
+    else if (!l.trim()) c(); else { c(); o += `<p>${i(l)}</p>`; }
+  }
+  c(); return o;
+}
+function drawNotes() {
+  const b = $('notes'), s = near(b), top = b.scrollTop;
+  b.innerHTML = md(S.notes); b.scrollTop = s ? b.scrollHeight : top;
+}
+
+// ---- 音声認識（切れたら自動再開。時間制限なし） ----
+function seg(text) {
+  text = text.trim(); if (!text) return;
+  const x = { t: el(), text }; S.segs.push(x); dirty = true; add(x);
+}
+function spawn() {
+  rec = new SR(); rec.lang = 'ja-JP'; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = (e) => {
+    fail = 0; let p = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) e.results[i].isFinal ? seg(e.results[i][0].transcript) : (p += e.results[i][0].transcript);
+    live = p; $('live').textContent = p;
+  };
+  rec.onerror = (e) => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { st('マイクが許可されていない', 1); stop(true); }
+    else if (e.error === 'network') { fail++; st('音声認識のネットワークエラー（自動で再開）', 1); }
+  };
+  rec.onend = () => {
+    if (live) { seg(live); live = ''; $('live').textContent = ''; }
+    if (on) setTimeout(() => { if (on) try { rec.start(); } catch {} }, Math.min(300 * 2 ** fail, 5000));
+  };
+  rec.start();
+}
+const lock = async () => { try { wake = await navigator.wakeLock.request('screen'); } catch {} };
+function start() {
+  if (!SR) return st('このブラウザは音声認識に未対応。Safari か Chrome で開いて', 1);
+  on = true; t0 = last = Date.now(); fail = 0; lock(); spawn(); ui(); st('');
+}
+function stop(skip) {
+  if (!on) return;
+  S.accum += Date.now() - t0; on = false; dirty = true;
+  try { rec.stop(); } catch {} try { wake && wake.release(); } catch {} wake = null;
+  ui(); save(); if (!skip) setTimeout(() => update('live'), 400);  // 途中の認識文が確定してから反映
+}
+const ui = () => { $('rec').textContent = on ? '■ 停止' : (S.segs.length ? '● 再開' : '● 開始'); $('rec').className = on ? 'on' : ''; };
+
+// ---- ノート更新（Claude） ----
+const pend = () => S.segs.slice(S.sentSeg).reduce((a, s) => a + s.text.length, 0);
+async function update(mode) {
+  if (busy) return;
+  const fin = mode === 'final', segs = fin ? S.segs : S.segs.slice(S.sentSeg), memos = S.memos.slice(S.sentMemo);
+  if (!segs.length && !memos.length) return;
+  busy = true; last = Date.now();
+  const eS = S.segs.length, eM = S.memos.length, ac = new AbortController();
+  const to = setTimeout(() => ac.abort(), fin ? 300_000 : 180_000);
+  st(`${fin ? '最終整理' : 'ノート更新'}中（Haiku 5.5）…`);
+  try {
+    const key = $('key').value.trim(); if (!key) throw new Error('APIキーが未入力');
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST', signal: ac.signal,
+      headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json',
+                 'anthropic-dangerous-direct-browser-access': 'true' },
+      body: JSON.stringify({ model: MODEL, max_tokens: 16000, stream: true, system: fin ? SYSTEM_FINAL : SYSTEM_LIVE,
+        messages: [{ role: 'user', content: buildUser({ mode, context: S.context, notes: S.notes,
+          transcript: segs.map((s) => `[${fmt(s.t)}] ${s.text}`).join('\n'),
+          memos: memos.map((m) => `[${fmt(m.t)}] ${m.text}`) }) }] }),
+    });
+    if (!res.ok) { let t = await res.text(); try { t = JSON.parse(t).error.message; } catch {} throw new Error(`API ${res.status}: ${t.slice(0, 200)}`); }
+    const rd = res.body.getReader(), dec = new TextDecoder(); let buf = '', out = '', ok = false;
+    for (;;) {
+      const { done, value } = await rd.read(); if (done) break;
+      buf += dec.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let i; while ((i = buf.indexOf('\n\n')) >= 0) {
+        const ev = buf.slice(0, i); buf = buf.slice(i + 2);
+        const l = ev.split('\n').find((x) => x.startsWith('data:')); if (!l) continue;
+        let j; try { j = JSON.parse(l.slice(5)); } catch { continue; }
+        if (j.type === 'content_block_delta' && j.delta && j.delta.type === 'text_delta') out += j.delta.text;
+        else if (j.type === 'message_delta' && j.delta && j.delta.stop_reason === 'max_tokens') throw new Error('出力が上限に達した');
+        else if (j.type === 'message_stop') ok = true;
+        else if (j.type === 'error') throw new Error((j.error && j.error.message) || 'stream error');
+      }
+    }
+    if (!ok) throw new Error('応答が途中で切れた');
+    S.notes = out.trim(); S.sentSeg = eS; S.sentMemo = eM; dirty = true; drawNotes();
+    st((fin ? '最終整理完了 ' : 'ノート更新 ') + new Date().toLocaleTimeString('ja-JP'));
+  } catch (e) { st('ノート更新に失敗（書き起こしは保持・次回再試行）: ' + e.message, 1); }
+  finally { clearTimeout(to); busy = false; save(); }
+}
+
+// ---- 操作 ----
+$('rec').onclick = () => (on ? stop() : start());
+$('now').onclick = () => {
+  if (busy) return st('更新中…');
+  if (!pend() && S.memos.length <= S.sentMemo) return st('反映する新しい書き起こしがない');
+  update('live');
+};
+$('fin').onclick = async () => { $('menu').open = false; stop(true); await update('final'); };
+$('ctx').oninput = (e) => { S.context = e.target.value; dirty = true; };
+$('key').oninput = (e) => { try { localStorage.setItem(KEYSTORE, e.target.value.trim()); } catch {} };
+$('memo').onkeydown = (e) => {
+  const v = e.target.value.trim(); if (e.key !== 'Enter' || e.isComposing || !v) return;
+  const m = { t: el(), text: v }; S.memos.push(m); dirty = true; add(m, 1); e.target.value = '';
+};
+$('save').onclick = () => {
+  const body = `# 講義ノート ${new Date().toLocaleDateString('ja-JP')}\n\n${S.notes}\n\n---\n\n## 書き起こし\n\n` +
+    S.segs.map((s) => `[${fmt(s.t)}] ${s.text}`).join('\n') + '\n';
+  const d = new Date(), p = (x) => String(x).padStart(2, '0');
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([body], { type: 'text/markdown' })),
+    download: `lecture-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.md` });
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+$('clr').onclick = () => {
+  if (!confirm('書き起こしとノートを全部消す？')) return;
+  stop(true); Object.assign(S, { segs: [], memos: [], notes: '', sentSeg: 0, sentMemo: 0, accum: 0 });
+  dirty = true; save(); drawAll(); drawNotes(); ui(); $('t').textContent = '0:00'; st(''); $('menu').open = false;
+};
+setInterval(() => {
+  if (on) {
+    $('t').textContent = fmt(el());
+    if (!busy && Date.now() - last >= EVERY && (pend() >= MIN || S.memos.length > S.sentMemo)) update('live');
+  }
+  if (++n % 10 === 0) save();
+}, 1000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') save(); else if (on) lock(); });
+addEventListener('pagehide', save);
+
+// 起動
+$('ctx').value = S.context; try { $('key').value = localStorage.getItem(KEYSTORE) || ''; } catch {}
+drawAll(); drawNotes(); ui(); $('t').textContent = fmt(el());
+if (!SR) st('このブラウザは音声認識に未対応。Safari か Chrome で開いて', 1);
+else if (!$('key').value) { $('menu').open = true; st('APIキーを入れて', 1); }
+else if (S.segs.length) st('前回の続き（「再開」で続きから）');
+</script>
+</body>
+</html>
